@@ -144,11 +144,6 @@ class RouteMockFragment : Fragment() {
 
         }
 
-        requireContext().selectRoute?.let {
-            binding.mockRouteName.text = it.name
-            mockServiceViewModel.selectedRoute = it
-        }
-
         setupRouteSteps()
         refreshPaceControls()
         binding.routePaceSlider.setLabelFormatter { RoutePace.format(it.toInt()) }
@@ -298,6 +293,10 @@ class RouteMockFragment : Fragment() {
                 var lastMockEnabled: Boolean? = null
                 MockRuntime.state.collect { state ->
                     val currentBinding = _binding ?: return@collect
+                    val routeName = state.routeName.ifEmpty { getString(R.string.none_route) }
+                    if (currentBinding.mockRouteName.text != routeName) {
+                        currentBinding.mockRouteName.text = routeName
+                    }
                     currentBinding.runtimeStatus.text = getString(R.string.runtime_status_inline,
                         RuntimeDiagnostics.phaseLabel(requireContext(), state.phase))
                     if (lastMockEnabled != state.mockEnabled) {
@@ -373,7 +372,7 @@ class RouteMockFragment : Fragment() {
     private fun setupRouteList() {
         val adapter = HistoricalRouteAdapter(mutableListOf()) { route, longClick ->
             if (!transferViewModel.state.value.busy) {
-                if (longClick) showExportOptions(route) else selectRoute(route)
+                if (longClick) showRouteActions(route) else selectRoute(route)
             }
         }
         routeAdapter = adapter
@@ -390,24 +389,7 @@ class RouteMockFragment : Fragment() {
                 val route = adapter[position]
                 // Reset the swiped row even if the dialog is dismissed by Back or rotation.
                 adapter.notifyItemChanged(position)
-                if (transferViewModel.state.value.busy) return
-                routeActionsDialog?.dismiss()
-                val appContext = requireContext().applicationContext
-                routeActionsDialog = MaterialAlertDialogBuilder(requireContext())
-                    .setTitle("删除路线")
-                    .setMessage("确定要删除路线（${route.name}）吗？")
-                    .setPositiveButton("删除") { _, _ ->
-                        transferViewModel.delete(route) { remaining ->
-                            if (mockServiceViewModel.selectedRoute == route && route !in remaining) {
-                                mockServiceViewModel.stopMovement()
-                                mockServiceViewModel.selectedRoute = null
-                                appContext.selectRoute = null
-                                _binding?.mockRouteName?.setText(R.string.none_route)
-                            }
-                        }
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
+                confirmDeleteRoute(route)
             }
         }).attachToRecyclerView(binding.historicalRouteList)
     }
@@ -418,7 +400,6 @@ class RouteMockFragment : Fragment() {
             return
         }
         mockServiceViewModel.stopMovement()
-        binding.mockRouteName.text = route.name
         mockServiceViewModel.selectedRoute = route
         requireContext().selectRoute = route
         val lm = mockServiceViewModel.locationManager
@@ -431,22 +412,97 @@ class RouteMockFragment : Fragment() {
         }
     }
 
-    private fun showExportOptions(route: HistoricalRoute? = null) {
+    private fun showRouteActions(route: HistoricalRoute) {
+        val choices = arrayOf(
+            getString(R.string.route_rename),
+            getString(R.string.route_export_single_json),
+            getString(R.string.route_export_single_gpx),
+            getString(R.string.route_delete)
+        )
+        routeActionsDialog?.dismiss()
+        routeActionsDialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(route.name)
+            .setItems(choices) { _, index ->
+                when (index) {
+                    0 -> showRenameDialog(route)
+                    1 -> transferViewModel.prepareExport(route, RouteFileCodec.Format.JSON)
+                    2 -> transferViewModel.prepareExport(route, RouteFileCodec.Format.GPX)
+                    3 -> confirmDeleteRoute(route)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun confirmDeleteRoute(route: HistoricalRoute) {
         if (transferViewModel.state.value.busy) return
-        val choices = if (route == null) arrayOf("导出全部路线（JSON）", "导出当前路线（JSON）",
+        routeActionsDialog?.dismiss()
+        routeActionsDialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.route_delete)
+            .setMessage(getString(R.string.route_delete_confirm, route.name))
+            .setPositiveButton(R.string.route_delete_action) { _, _ ->
+                transferViewModel.delete(route) { remaining ->
+                    if (mockServiceViewModel.selectedRoute == route && route !in remaining) {
+                        mockServiceViewModel.selectedRoute = null
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showRenameDialog(route: HistoricalRoute) {
+        val input = DialogInputBinding.inflate(layoutInflater)
+        input.title.setText(R.string.route_rename)
+        input.value.setText(route.name)
+        input.value.setSelectAllOnFocus(true)
+        input.value.requestFocus()
+
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setView(input.root)
+            .setPositiveButton(R.string.route_pace_save, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        routeActionsDialog = dialog
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (transferViewModel.state.value.busy) return@setOnClickListener
+                val name = try {
+                    RouteFileCodec.normalizeName(input.value.text?.toString().orEmpty())
+                } catch (e: IllegalArgumentException) {
+                    input.value.error = e.message
+                    return@setOnClickListener
+                }
+                if (name == route.name) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                transferViewModel.rename(route, name) {
+                    if (mockServiceViewModel.selectedRoute == route) {
+                        mockServiceViewModel.selectedRoute = route.copy(name = name)
+                    }
+                    dialog.dismiss()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showExportOptions() {
+        if (transferViewModel.state.value.busy) return
+        val choices = arrayOf("导出全部路线（JSON）", "导出当前路线（JSON）",
             "导出全部路线（GPX）", "导出当前路线（GPX）")
-            else arrayOf("导出此路线（JSON）", "导出此路线（GPX）")
         routeActionsDialog?.dismiss()
         routeActionsDialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.route_export)
             .setItems(choices) { _, index ->
-                val selected = route ?: if (index % 2 == 1) mockServiceViewModel.selectedRoute else null
-                if (route == null && index % 2 == 1 && selected == null) {
+                val currentOnly = index % 2 == 1
+                val selected = if (currentOnly) mockServiceViewModel.selectedRoute else null
+                if (currentOnly && selected == null) {
                     showToast("请先选择一条路线")
                 } else {
-                    val gpx = if (route == null) index >= 2 else index == 1
-                    transferViewModel.prepareExport(selected,
-                        if (gpx) RouteFileCodec.Format.GPX else RouteFileCodec.Format.JSON)
+                    val format = if (index >= 2) RouteFileCodec.Format.GPX else RouteFileCodec.Format.JSON
+                    transferViewModel.prepareExport(selected, format)
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)

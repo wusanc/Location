@@ -71,7 +71,7 @@ object MockRuntime {
     var selectedRoute: HistoricalRoute? = null
         set(value) {
             if (field == value) return
-            stopMovement()
+            if (field?.route != value?.route) stopMovement()
             field = value?.copy(route = value.route.toList())
             mutableState.value = mutableState.value.copy(routeName = value?.name.orEmpty())
         }

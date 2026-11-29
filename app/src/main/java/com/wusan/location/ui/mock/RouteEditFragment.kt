@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.isVisible
 import androidx.core.widget.addTextChangedListener
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
@@ -15,7 +16,6 @@ import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import com.alibaba.fastjson2.JSON
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.textfield.TextInputEditText
 import com.tencent.tencentmap.mapsdk.maps.CameraUpdateFactory
 import com.tencent.tencentmap.mapsdk.maps.TencentMap
 import com.tencent.tencentmap.mapsdk.maps.model.CameraPosition
@@ -26,6 +26,7 @@ import com.tencent.tencentmap.mapsdk.maps.model.Marker
 import com.tencent.tencentmap.mapsdk.maps.model.MarkerOptions
 import com.tencent.tencentmap.mapsdk.maps.model.PolylineOptions
 import com.wusan.location.R
+import com.wusan.location.databinding.DialogAddRouteBinding
 import com.wusan.location.databinding.FragmentRouteEditBinding
 import com.wusan.location.ext.gcj02
 import com.wusan.location.ext.mapType
@@ -35,6 +36,7 @@ import com.wusan.location.ui.viewmodel.MapViewModel
 import com.wusan.location.ui.viewmodel.RouteDraftViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -51,10 +53,14 @@ class RouteEditFragment : Fragment() {
     private var endMarker: Marker? = null
     private var editorDialog: AlertDialog? = null
     private var centered = false
+    private var draftReady = false
+    private var mapTouched = false
     private var menuOpen = true
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         _binding = FragmentRouteEditBinding.inflate(inflater, container, false)
+        draftReady = false
+        mapTouched = false
         val map = binding.bmapView.map
         centered = draft.cameraPosition != null || draft.points.isNotEmpty() ||
             mapViewModel.markedLoc != null || mapViewModel.currentLocation != null
@@ -74,6 +80,7 @@ class RouteEditFragment : Fragment() {
         }
         gestureListener = object : TencentMapGestureListener {
             override fun onDown(x: Float, y: Float): Boolean {
+                mapTouched = true
                 centered = true
                 map.stopAnimation()
                 return false // The SDK still handles the gesture normally.
@@ -112,7 +119,7 @@ class RouteEditFragment : Fragment() {
         locationSource = MapLocationSource(requireContext()) { point ->
             if (_binding != null) {
                 mapViewModel.currentLocation = point
-                if (!centered && !draft.drawing) {
+                if (!centered && draft.points.isEmpty()) {
                     centered = true
                     map.moveCamera(CameraUpdateFactory.newLatLng(point.gcj02))
                 }
@@ -150,11 +157,13 @@ class RouteEditFragment : Fragment() {
         }
         binding.fabRollback.setOnClickListener {
             draft.points.removeLastOrNull()
+            persistDraft()
             refresh()
         }
         binding.fabComplete.setOnClickListener { showRouteDialog() }
         binding.fabMyLocation.setOnClickListener {
             mapViewModel.currentLocation?.let {
+                mapTouched = true
                 centered = true
                 map.animateCamera(CameraUpdateFactory.newLatLng(it.gcj02))
             } ?: toast("尚未获取到定位")
@@ -163,12 +172,49 @@ class RouteEditFragment : Fragment() {
         return binding.root
     }
 
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        val appContext = requireContext().applicationContext
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val restoredPoints = RouteStore.readDraft(appContext)
+                draft.points.clear()
+                draft.points.addAll(restoredPoints)
+                if (!mapTouched && draft.cameraPosition == null) {
+                    restoredPoints.lastOrNull()?.let { point ->
+                        centered = true
+                        binding.bmapView.map.moveCamera(CameraUpdateFactory.newLatLng(point.gcj02))
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                toast(getString(R.string.route_draft_read_failed))
+            }
+            draftReady = true
+            refresh()
+        }
+    }
+
     private fun resetDraft() {
         draft.points.clear()
-        draft.drawing = false
         centered = true
         mapViewModel.clearMarker()
+        persistDraft()
         refresh()
+    }
+
+    private fun persistDraft() {
+        val writing = RouteStore.writeDraft(requireContext().applicationContext, draft.points.toList())
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                writing.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                toast(getString(R.string.route_draft_write_failed))
+            }
+        }
     }
 
     private fun appendPoint(point: Pair<Double, Double>) {
@@ -184,8 +230,8 @@ class RouteEditFragment : Fragment() {
             toast("路线已达到 ${RouteFileCodec.MAX_POINTS} 个点，请完成保存")
             return
         }
-        draft.drawing = true
         draft.points.add(point)
+        persistDraft()
         refresh()
     }
 
@@ -229,8 +275,10 @@ class RouteEditFragment : Fragment() {
         val map = current.bmapView.map
         val candidate = map.cameraPosition.target.wgs84
         val count = draft.points.size
-        current.btnAddPoint.isEnabled = count < RouteFileCodec.MAX_POINTS
-        current.fabRollback.isEnabled = count > 0
+        current.btnAddPoint.isEnabled = draftReady && count < RouteFileCodec.MAX_POINTS
+        current.fabRollback.isEnabled = draftReady && count > 0
+        current.fabStart.isEnabled = draftReady
+        current.fabComplete.isEnabled = draftReady
         val last = draft.points.lastOrNull()
         if (last == null || distance(last, candidate) < 0.05f) {
             previewLine?.remove()
@@ -246,24 +294,58 @@ class RouteEditFragment : Fragment() {
     private fun showRouteDialog() {
         if (editorDialog?.isShowing == true) return
         if (draft.points.size < 2) { toast(getString(R.string.route_edit_need_points)); return }
-        val view = layoutInflater.inflate(R.layout.dialog_add_route, null)
-        val nameInput = view.findViewById<TextInputEditText>(R.id.etRouteName)
-        val routeInput = view.findViewById<TextInputEditText>(R.id.etRouteSet)
-        routeInput.setText(JSON.toJSONString(draft.points))
-        nameInput.addTextChangedListener { nameInput.error = null }
-        routeInput.addTextChangedListener { routeInput.error = null }
-        val dialog = MaterialAlertDialogBuilder(requireContext()).setView(view)
-            .setPositiveButton("保存", null).setNegativeButton(android.R.string.cancel, null).create()
+        val points = draft.points.toList()
+        val ui = DialogAddRouteBinding.inflate(layoutInflater)
+        ui.routePointCount.text = getString(R.string.route_save_point_count, points.size)
+        ui.etRouteName.addTextChangedListener { ui.routeNameLayout.error = null }
+        ui.etRouteSet.addTextChangedListener { ui.routeSaveError.isVisible = false }
+
+        val dialog = MaterialAlertDialogBuilder(requireContext()).setView(ui.root)
+            .setPositiveButton(R.string.route_pace_save, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
         editorDialog = dialog
-        dialog.setOnDismissListener { if (editorDialog === dialog) editorDialog = null }
+        var prepareJson: Job? = null
+        dialog.setOnDismissListener {
+            prepareJson?.cancel()
+            if (editorDialog === dialog) editorDialog = null
+        }
+        ui.routeJsonEdit.setOnClickListener {
+            val saveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ui.routeJsonEdit.isEnabled = false
+            ui.routeJsonEdit.setText(R.string.route_save_json_loading)
+            ui.routeSaveError.isVisible = false
+            saveButton.isEnabled = false
+            prepareJson = viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    val json = withContext(Dispatchers.Default) { JSON.toJSONString(points) }
+                    ui.etRouteSet.setText(json)
+                    ui.routeJsonLayout.isVisible = true
+                    ui.routeJsonEdit.isVisible = false
+                    ui.routePointCount.isVisible = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    ui.routeSaveError.setText(R.string.route_save_json_failed)
+                    ui.routeSaveError.isVisible = true
+                } finally {
+                    if (dialog.isShowing) {
+                        ui.routeJsonEdit.setText(R.string.route_save_json_edit)
+                        ui.routeJsonEdit.isEnabled = true
+                        saveButton.isEnabled = true
+                    }
+                }
+            }
+        }
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val name = nameInput.text?.toString()?.trim().orEmpty()
-                if (name.isBlank() || name.length > 120 || name.any { it.code < 32 }) {
-                    nameInput.error = "名称须为 1～120 个字符，不能包含控制字符"
+                val name = try {
+                    RouteFileCodec.normalizeName(ui.etRouteName.text?.toString().orEmpty())
+                } catch (e: IllegalArgumentException) {
+                    ui.routeNameLayout.error = e.message
                     return@setOnClickListener
                 }
-                val text = routeInput.text?.toString().orEmpty()
+                val editedJson = if (ui.routeJsonLayout.isVisible) ui.etRouteSet.text.toString() else null
                 val appContext = requireContext().applicationContext
                 viewLifecycleOwner.lifecycleScope.launch {
                     val saveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -271,22 +353,20 @@ class RouteEditFragment : Fragment() {
                     saveButton.isEnabled = false
                     cancelButton.isEnabled = false
                     dialog.setCancelable(false)
-                    routeInput.isEnabled = false
-                    nameInput.isEnabled = false
+                    ui.routeJsonEdit.isEnabled = false
+                    ui.etRouteSet.isEnabled = false
+                    ui.etRouteName.isEnabled = false
+                    ui.routeSaveError.isVisible = false
                     try {
-                        val (savedRoute, result) = withContext(Dispatchers.IO) {
-                            require(text.toByteArray(Charsets.UTF_8).size <= RouteFileCodec.MAX_BYTES) { "路线内容不能超过 ${RouteFileCodec.MAX_FILE_MB} MB" }
-                            val points = try { JSON.parseArray(text) }
-                                catch (e: Exception) { throw IllegalArgumentException("路线 JSON 格式错误，请检查后重试", e) }
-                            require(points != null && points.size >= 2) { "路线至少需要两个坐标点" }
-                            val raw = JSON.toJSONString(mapOf("name" to name, "route" to points))
-                            val route = RouteFileCodec.decode(raw.byteInputStream()).single()
-                            // Save the exact validated editor contents; use the same locked store as import.
-                            route to RouteStore.import(appContext, listOf(route))
+                        val route = if (editedJson == null) {
+                            HistoricalRoute(name, points)
+                        } else {
+                            withContext(Dispatchers.Default) {
+                                RouteFileCodec.decodeEditorRoute(name, editedJson)
+                            }
                         }
-                        draft.drawing = false
+                        val result = RouteStore.saveDraftAsRoute(appContext, route)
                         draft.points.clear()
-                        draft.points.addAll(savedRoute.route)
                         refresh()
                         toast(if (result.added == 0) "相同路线已存在，未重复保存" else
                             if (result.renamed > 0) "路线已保存，同名路线已自动重命名" else "路线已保存")
@@ -294,14 +374,16 @@ class RouteEditFragment : Fragment() {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        routeInput.error = e.message ?: "路线保存失败，请检查坐标和存储空间"
+                        ui.routeSaveError.text = e.message ?: getString(R.string.route_save_failed)
+                        ui.routeSaveError.isVisible = true
                     } finally {
                         if (dialog.isShowing) {
                             saveButton.isEnabled = true
                             cancelButton.isEnabled = true
                             dialog.setCancelable(true)
-                            routeInput.isEnabled = true
-                            nameInput.isEnabled = true
+                            ui.routeJsonEdit.isEnabled = true
+                            ui.etRouteSet.isEnabled = true
+                            ui.etRouteName.isEnabled = true
                         }
                     }
                 }

@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.wusan.location.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,12 +94,27 @@ class RouteTransferViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    fun rename(route: HistoricalRoute, name: String, onRenamed: () -> Unit) {
+        if (mutableState.value.busy) return
+        runOperation {
+            val routes = withContext(Dispatchers.IO) { RouteStore.rename(context, route, name) }
+            onRenamed()
+            mutableState.value = mutableState.value.copy(
+                routes = routes.sortedBy { it.name },
+                message = context.getString(R.string.route_renamed)
+            )
+        }
+    }
+
     fun delete(route: HistoricalRoute, onDeleted: (List<HistoricalRoute>) -> Unit) {
         if (mutableState.value.busy) return
         runOperation {
             val routes = withContext(Dispatchers.IO) { RouteStore.delete(context, route) }
-            mutableState.value = mutableState.value.copy(routes = routes.sortedBy { it.name }, message = "已删除路线")
             onDeleted(routes)
+            mutableState.value = mutableState.value.copy(
+                routes = routes.sortedBy { it.name },
+                message = context.getString(R.string.route_deleted)
+            )
         }
     }
 

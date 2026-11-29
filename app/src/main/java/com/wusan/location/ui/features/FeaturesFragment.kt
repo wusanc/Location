@@ -56,6 +56,14 @@ class FeaturesFragment : Fragment() {
             R.id.nav_route_gallery
         )
 
+        bindCard(
+            binding.cardSensor,
+            R.drawable.baseline_control_camera_24,
+            R.string.sensor_simulation_title,
+            R.string.sensor_simulation_feature_desc,
+            R.id.nav_sensor_simulation
+        )
+
         return binding.root
     }
 

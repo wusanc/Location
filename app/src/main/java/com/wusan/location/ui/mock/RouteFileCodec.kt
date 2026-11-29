@@ -1,6 +1,7 @@
 package com.wusan.location.ui.mock
 
 import com.alibaba.fastjson2.JSON
+import net.sf.geographiclib.Geodesic
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
@@ -95,6 +96,13 @@ object RouteFileCodec {
         var duplicates = 0
         var renamed = 0
         checked.forEach { route ->
+            val (startLat, startLon) = route.route.first()
+            require(route.route.any { (lat, lon) ->
+                (lat != startLat || lon != startLon) &&
+                    Geodesic.WGS84.Inverse(startLat, startLon, lat, lon).s12 > 0.0
+            }) {
+                "路线“${route.name}”至少需要两个不同位置的坐标点"
+            }
             if (!geometry.add(route.route)) {
                 duplicates++
             } else {
@@ -123,20 +131,39 @@ object RouteFileCodec {
             "最多支持 $MAX_ROUTES 条路线、共 $MAX_POINTS 个坐标点"
         }
         return routes.map { route ->
-            val name = route.name.trim()
-            require(name.isNotEmpty() && name.length <= MAX_NAME && name.none { it.code < 32 }) {
-                "路线名称须为 1～120 个字符，不能包含控制字符"
-            }
+            val name = normalizeName(route.name)
             require(route.route.isNotEmpty()) { "路线“$name”没有坐标点" }
             route.route.forEach { (lat, lon) -> checkPoint(lat, lon) }
             route.copy(name = name)
         }
     }
 
+    internal fun normalizeName(name: String): String {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= MAX_NAME && trimmed.none { it.code < 32 }) {
+            "路线名称须为 1～120 个字符，不能包含控制字符"
+        }
+        return trimmed
+    }
+
     private fun checkPoint(lat: Double, lon: Double) {
         require(lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
             "坐标超出范围：纬度 -90～90，经度 -180～180"
         }
+    }
+
+    internal fun decodeEditorRoute(name: String, text: String): HistoricalRoute {
+        require(text.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
+            "路线内容不能超过 $MAX_FILE_MB MB"
+        }
+        val points = try {
+            JSON.parseArray(text)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("路线 JSON 格式错误，请检查后重试", e)
+        }
+        require(points != null && points.size >= 2) { "路线至少需要两个坐标点" }
+        require(points.size <= MAX_POINTS) { "最多支持 $MAX_POINTS 个坐标点" }
+        return HistoricalRoute(name, points.map { decodeJsonPoint(it, modern = false) })
     }
 
     private fun decodeJson(text: String): List<HistoricalRoute> {
@@ -163,13 +190,15 @@ object RouteFileCodec {
                 ?: throw IllegalArgumentException("路线缺少坐标数组")
             pointCount += points.size
             require(pointCount <= MAX_POINTS) { "最多支持 $MAX_POINTS 个坐标点" }
-            HistoricalRoute(name, points.map { point ->
-                val p = point as? Map<*, *> ?: throw IllegalArgumentException("坐标点必须是 JSON 对象")
-                fun number(key: String): Double = (p[key] as? Number)?.toDouble()
-                    ?: throw IllegalArgumentException("坐标字段 $key 缺失或不是数字")
-                number(if (modern) "latitude" else "first") to number(if (modern) "longitude" else "second")
-            })
+            HistoricalRoute(name, points.map { decodeJsonPoint(it, modern) })
         }
+    }
+
+    private fun decodeJsonPoint(point: Any?, modern: Boolean): Pair<Double, Double> {
+        val fields = point as? Map<*, *> ?: throw IllegalArgumentException("坐标点必须是 JSON 对象")
+        fun number(key: String): Double = (fields[key] as? Number)?.toDouble()
+            ?: throw IllegalArgumentException("坐标字段 $key 缺失或不是数字")
+        return number(if (modern) "latitude" else "first") to number(if (modern) "longitude" else "second")
     }
 
     private fun decodeGpx(text: String): List<HistoricalRoute> {
